@@ -1,7 +1,7 @@
 // ===== TARS — AI cosmic intelligence configuration =====
 export const TARS_API_KEY = import.meta.env.VITE_ANTHROPIC_API_KEY;
 export const TARS_API_URL = 'https://api.anthropic.com/v1/messages';
-export const TARS_MODEL = 'claude-sonnet-4-20250514';
+export const TARS_MODEL = 'claude-sonnet-5-5';
 export const TARS_ERROR_MESSAGE = 'Signal lost. Check your API key or connection. — TARS';
 export const TARS_AUTO_PROMPT = "Analyze my win history and give me one insight I probably haven't noticed. Focus on cross-goal connections, behavioral patterns, or momentum. Be specific — reference actual wins and dates. 3-4 sentences max.";
 export const TARS_SUGGESTIONS = [
