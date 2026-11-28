@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { getConstellationPattern } from '../../constants/constellations';
+import { ArrowLeft, ChevronRight, Sparkles, X } from '../icons';
 
 const ConstellationCanvas = React.memo(function ConstellationCanvas({ cards, categoryColors, forceAnimate, sbHighlightedWins = [] }) {
   const allCards = cards;

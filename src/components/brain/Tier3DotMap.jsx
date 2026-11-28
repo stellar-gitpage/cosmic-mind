@@ -1,6 +1,9 @@
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { getConstellationPattern } from '../../constants/constellations';
 import { T3_W, T3_H, T3_PAD, T3_CELL, t3Clamp } from '../../constants/tier3';
+import { ArrowLeft, ChevronRight, X } from '../icons';
+import SingleDayConstellation from './SingleDayConstellation';
+import ConstellationCanvas from './ConstellationCanvas';
 
 const Tier3DotMap = React.memo(function Tier3DotMap({ cards, categoryColors, onZoomTierChange, sbHighlightedWins = [] }) {
   // Map cardId -> count of highlighted wins (for dot glow + monthly badges)
