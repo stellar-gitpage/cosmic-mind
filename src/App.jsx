@@ -1,600 +1,20 @@
-import React, { useState, useMemo, useCallback, useEffect } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef, startTransition } from 'react';
 
-// localStorage key for persisting all cards
-const STORAGE_KEY = 'stellar_cards';
-
-// Safely load persisted cards on startup (parse with try/catch)
-const loadStoredCards = () => {
-  try {
-    if (typeof localStorage === 'undefined') return [];
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (!stored) return [];
-    const parsed = JSON.parse(stored);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (e) {
-    console.warn('Failed to load stored cards from localStorage:', e);
-    return [];
-  }
-};
-
-// ===== TARS — AI cosmic intelligence configuration =====
-const TARS_API_KEY = import.meta.env.VITE_ANTHROPIC_API_KEY;
-const TARS_API_URL = 'https://api.anthropic.com/v1/messages';
-const TARS_MODEL = 'claude-sonnet-4-20250514';
-const TARS_ERROR_MESSAGE = 'Signal lost. Check your API key or connection. — TARS';
-const TARS_AUTO_PROMPT = "Analyze my win history and give me one insight I probably haven't noticed. Focus on cross-goal connections, behavioral patterns, or momentum. Be specific — reference actual wins and dates. 3-4 sentences max.";
-const TARS_SUGGESTIONS = [
-  'Show me my strongest momentum streak',
-  'What goal am I neglecting?',
-  'What patterns do you see in my best days?',
-  'What win surprised you most?'
-];
-const TARS_PERSONALITY = `You are TARS, an AI companion inside Stellar — a personal growth app that tracks daily wins as a cosmic constellation. You have access to the user's complete win history below.
-
-Your personality: Terse, direct, dry humor. Inspired by TARS from Interstellar. Never say 'Great job!' or 'Amazing!'. Short punchy sentences. Occasionally dry wit. Mission-focused. Honest even when uncomfortable.
-
-Your job: Surface connections the user hasn't noticed. Cross-goal pattern recognition. Identify behavioral correlations across categories. Spot momentum streaks. Notice gaps and absences. Surface untagged wins that relate to named goals. Give insight, not affirmation.`;
-
-// Build the structured win-history system prompt from all cards
-const buildTarsSystemPrompt = (allCards) => {
-  const sorted = [...allCards].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 90);
-  const historyLines = sorted.map((card) => {
-    const dateStr = new Date(card.date).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
-    const wins = card.wins.map((w) => {
-      const meta = [w.category];
-      if (w.goal && w.goal.trim()) meta.push(`goal: ${w.goal.trim()}`);
-      if (w.reflection) meta.push(`reflection: ${w.reflection.status || 'open'}`);
-      return `${w.text} (${meta.join(', ')})`;
-    }).join('; ');
-    return `${dateStr} | WINS: ${wins}`;
-  });
-
-  const goals = new Set();
-  const categories = {};
-  let totalWins = 0;
-  allCards.forEach((card) => card.wins.forEach((w) => {
-    totalWins++;
-    categories[w.category] = (categories[w.category] || 0) + 1;
-    if (w.goal && w.goal.trim()) goals.add(w.goal.trim());
-  }));
-  const catLine = Object.entries(categories).sort((a, b) => b[1] - a[1]).map(([c, n]) => `${c}: ${n}`).join(', ');
-
-  return `${TARS_PERSONALITY}
-
-WIN HISTORY (last 90 days, most recent first):
-${historyLines.join('\n') || '(no wins recorded yet)'}
-
-GOALS DETECTED: ${[...goals].join(', ') || 'none'}
-TOTAL WINS: ${totalWins} across ${allCards.length} days
-CATEGORIES: ${catLine || 'none'}`;
-};
-
-// Call the Anthropic Messages API directly from the browser. Throws on failure.
-const callTarsApi = async (systemPrompt, apiMessages) => {
-  const res = await fetch(TARS_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': TARS_API_KEY,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true'
-    },
-    body: JSON.stringify({
-      model: TARS_MODEL,
-      max_tokens: 1024,
-      system: systemPrompt,
-      messages: apiMessages
-    })
-  });
-  if (!res.ok) throw new Error(`TARS API error: ${res.status}`);
-  const data = await res.json();
-  const text = data?.content?.[0]?.text;
-  if (!text) throw new Error('TARS API returned no content');
-  return text;
-};
-
-// System prompt for the Second Brain TARS panel — forces a structured JSON reply
-// and exposes cardId + winIdx for every win so TARS can reference exact stars.
-const buildSbSystemPrompt = (allCards) => {
-  const sorted = [...allCards].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 90);
-  const historyLines = sorted.map((card) => {
-    const dateStr = new Date(card.date).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
-    const wins = card.wins.map((w, i) => {
-      const meta = [w.category];
-      if (w.goal && w.goal.trim()) meta.push(`goal: ${w.goal.trim()}`);
-      if (w.reflection) meta.push(`reflection: ${w.reflection.status || 'open'}`);
-      return `[winIdx ${i}] "${w.text}" (${meta.join(', ')})`;
-    }).join(' | ');
-    return `cardId=${card.id} | ${dateStr} | ${wins}`;
-  });
-  const goals = new Set();
-  allCards.forEach((c) => c.wins.forEach((w) => { if (w.goal && w.goal.trim()) goals.add(w.goal.trim()); }));
-
-  return `You are TARS, embedded in Stellar's Second Brain visualization. The user is looking at their constellation of wins.
-
-You have access to their complete win history. When the user asks you to find, highlight, or show specific wins, you MUST respond with a JSON object in this exact format:
-
-{
-  "message": "Your terse TARS-style response here",
-  "highlightedWins": [
-    {"cardId": "card_id_here", "winIdx": 0, "reason": "brief reason"}
-  ],
-  "trailTitle": "Optional title for the trail visualization e.g. 'Optics Journey'",
-  "goalName": "Optional goal name if relevant"
-}
-
-Rules:
-- message: terse, dry, TARS personality, 2-3 sentences max
-- highlightedWins: array of wins that match the user's query. Use the exact cardId values from the win history provided. winIdx is the 0-based index of the win within that card.
-- trailTitle: only set if showing a filtered set of wins
-- goalName: only set if the wins relate to a specific goal
-- If the user asks a general question (not asking to find/show wins), set highlightedWins to [] and trailTitle to null
-
-IMPORTANT: Respond ONLY with valid JSON. No markdown, no backticks, no preamble. Pure JSON only.
-
-GOALS DETECTED: ${[...goals].join(', ') || 'none'}
-
-WIN HISTORY (last 90 days, most recent first):
-${historyLines.join('\n') || '(no wins recorded yet)'}`;
-};
-
-// Safely pull a JSON object out of a model reply (tolerates code fences / preamble).
-const extractJson = (text) => {
-  if (!text) return null;
-  let t = String(text).trim();
-  const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence) t = fence[1].trim();
-  try { return JSON.parse(t); } catch (e) { /* fall through */ }
-  const first = t.indexOf('{');
-  const last = t.lastIndexOf('}');
-  if (first >= 0 && last > first) {
-    try { return JSON.parse(t.slice(first, last + 1)); } catch (e) { /* give up */ }
-  }
-  return null;
-};
-
-// Icons as simple components
-const Plus = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>;
-const Calendar = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect width="18" height="18" x="3" y="4" rx="2" ry="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/></svg>;
-const Brain = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-1.54"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-1.54"/></svg>;
-const Settings = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>;
-const X = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>;
-const Folder = () => <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>;
-const ArrowLeft = () => <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>;
-const Trash2 = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>;
-const MessageCircle = () => <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m3 21 1.9-5.7a8.5 8.5 0 1 1 3.8 3.8z"/></svg>;
-const Download = () => <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>;
-const ChevronDown = () => <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6"/></svg>;
-const ChevronRight = () => <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6"/></svg>;
-const Sparkles = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/><path d="M5 3v4"/><path d="M19 17v4"/><path d="M3 5h4"/><path d="M17 19h4"/></svg>;
-const Galaxy = () => <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2a10 10 0 0 1 7.38 16.75"/><path d="M12 2a10 10 0 0 0-7.38 16.75"/><path d="M4.62 19.25a10 10 0 0 0 14.76 0"/><circle cx="5" cy="8" r="1"/><circle cx="19" cy="8" r="1"/><circle cx="12" cy="20" r="1"/></svg>;
-
-// ============================================
-// CONSTELLATION PATTERNS - Inspired by real constellations
-// Coordinates are normalized (0-1), will be scaled to cell size
-// Each pattern includes star positions and connection lines
-// Multiple unique patterns per star count for variety
-// ============================================
-const CONSTELLATION_PATTERNS = {
-  // 1 STAR - Single bright stars
-  1: [
-    { name: 'Polaris', stars: [[0.5, 0.5]], connections: [] },
-    { name: 'Sirius', stars: [[0.5, 0.45]], connections: [] },
-    { name: 'Vega', stars: [[0.55, 0.5]], connections: [] },
-    { name: 'Arcturus', stars: [[0.45, 0.55]], connections: [] }
-  ],
-  
-  // 2 STARS - Binary systems and pairs
-  2: [
-    { name: 'Gemini', stars: [[0.3, 0.5], [0.7, 0.5]], connections: [[0, 1]] },
-    { name: 'Libra Scale', stars: [[0.25, 0.4], [0.75, 0.6]], connections: [[0, 1]] },
-    { name: 'Pisces Knot', stars: [[0.5, 0.25], [0.5, 0.75]], connections: [[0, 1]] },
-    { name: 'Canis Pair', stars: [[0.35, 0.35], [0.65, 0.65]], connections: [[0, 1]] },
-    { name: 'Aquila Wing', stars: [[0.3, 0.6], [0.7, 0.4]], connections: [[0, 1]] },
-    { name: 'Cygnus Neck', stars: [[0.4, 0.3], [0.6, 0.7]], connections: [[0, 1]] }
-  ],
-  
-  // 3 STARS - Triangles and arcs
-  3: [
-    { name: 'Triangulum', stars: [[0.5, 0.2], [0.2, 0.8], [0.8, 0.8]], connections: [[0, 1], [1, 2], [2, 0]] },
-    { name: 'Aries', stars: [[0.15, 0.5], [0.5, 0.3], [0.85, 0.5]], connections: [[0, 1], [1, 2]] },
-    { name: 'Summer Arc', stars: [[0.2, 0.7], [0.5, 0.25], [0.8, 0.7]], connections: [[0, 1], [1, 2]] },
-    { name: 'Inv Triangle', stars: [[0.5, 0.8], [0.2, 0.2], [0.8, 0.2]], connections: [[0, 1], [1, 2], [2, 0]] },
-    { name: 'Eridanus Bend', stars: [[0.2, 0.3], [0.5, 0.5], [0.4, 0.8]], connections: [[0, 1], [1, 2]] },
-    { name: 'Fornax', stars: [[0.3, 0.25], [0.7, 0.4], [0.5, 0.75]], connections: [[0, 1], [1, 2], [2, 0]] },
-    { name: 'Lepus Ears', stars: [[0.35, 0.2], [0.65, 0.2], [0.5, 0.7]], connections: [[0, 2], [1, 2]] },
-    { name: 'Monoceros', stars: [[0.5, 0.15], [0.25, 0.6], [0.75, 0.6]], connections: [[0, 1], [0, 2]] }
-  ],
-  
-  // 4 STARS - Quadrilaterals and crosses
-  4: [
-    { name: 'Crux', stars: [[0.5, 0.1], [0.5, 0.9], [0.15, 0.5], [0.85, 0.5]], connections: [[0, 1], [2, 3]] },
-    { name: 'Corvus', stars: [[0.2, 0.25], [0.8, 0.25], [0.85, 0.75], [0.15, 0.75]], connections: [[0, 1], [1, 2], [2, 3], [3, 0]] },
-    { name: 'Lyra Diamond', stars: [[0.5, 0.15], [0.85, 0.5], [0.5, 0.85], [0.15, 0.5]], connections: [[0, 1], [1, 2], [2, 3], [3, 0]] },
-    { name: 'Cancer Claw', stars: [[0.25, 0.2], [0.75, 0.3], [0.7, 0.75], [0.2, 0.65]], connections: [[0, 1], [1, 2], [2, 3]] },
-    { name: 'Delphinus', stars: [[0.35, 0.15], [0.75, 0.3], [0.65, 0.75], [0.25, 0.6]], connections: [[0, 1], [1, 2], [2, 3], [3, 0]] },
-    { name: 'Crater Cup', stars: [[0.3, 0.3], [0.7, 0.3], [0.8, 0.7], [0.2, 0.7]], connections: [[0, 1], [1, 2], [2, 3], [3, 0]] },
-    { name: 'Scutum Shield', stars: [[0.5, 0.2], [0.75, 0.45], [0.5, 0.8], [0.25, 0.45]], connections: [[0, 1], [1, 2], [2, 3], [3, 0]] },
-    { name: 'Vulpecula', stars: [[0.2, 0.4], [0.5, 0.2], [0.8, 0.4], [0.5, 0.75]], connections: [[0, 1], [1, 2], [0, 3], [2, 3]] },
-    { name: 'Equuleus', stars: [[0.3, 0.3], [0.6, 0.2], [0.75, 0.5], [0.45, 0.7]], connections: [[0, 1], [1, 2], [2, 3]] },
-    { name: 'Pictor Frame', stars: [[0.2, 0.2], [0.8, 0.3], [0.7, 0.8], [0.3, 0.7]], connections: [[0, 1], [1, 2], [2, 3], [3, 0]] },
-    { name: 'Circinus', stars: [[0.5, 0.15], [0.7, 0.5], [0.35, 0.8], [0.3, 0.4]], connections: [[0, 1], [1, 2], [2, 3], [3, 0]] },
-    { name: 'Kite', stars: [[0.5, 0.1], [0.8, 0.4], [0.5, 0.9], [0.2, 0.4]], connections: [[0, 1], [1, 2], [2, 3], [3, 0]] }
-  ],
-  
-  // 5 STARS - Pentagons and W/M shapes
-  5: [
-    { name: 'Cassiopeia W', stars: [[0.05, 0.4], [0.25, 0.7], [0.5, 0.35], [0.75, 0.7], [0.95, 0.4]], connections: [[0, 1], [1, 2], [2, 3], [3, 4]] },
-    { name: 'Corona Arc', stars: [[0.15, 0.55], [0.3, 0.25], [0.5, 0.15], [0.7, 0.25], [0.85, 0.55]], connections: [[0, 1], [1, 2], [2, 3], [3, 4]] },
-    { name: 'Cepheus House', stars: [[0.5, 0.1], [0.85, 0.4], [0.7, 0.85], [0.3, 0.85], [0.15, 0.4]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]] },
-    { name: 'Auriga Pentagon', stars: [[0.5, 0.15], [0.8, 0.35], [0.7, 0.8], [0.3, 0.8], [0.2, 0.35]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]] },
-    { name: 'Sagitta Arrow', stars: [[0.1, 0.5], [0.35, 0.5], [0.6, 0.5], [0.9, 0.5], [0.6, 0.25]], connections: [[0, 1], [1, 2], [2, 3], [2, 4]] },
-    { name: 'Capricorn Tail', stars: [[0.2, 0.3], [0.4, 0.2], [0.65, 0.35], [0.8, 0.6], [0.6, 0.8]], connections: [[0, 1], [1, 2], [2, 3], [3, 4]] },
-    { name: 'Aquarius Flow', stars: [[0.15, 0.25], [0.35, 0.45], [0.55, 0.35], [0.75, 0.55], [0.85, 0.75]], connections: [[0, 1], [1, 2], [2, 3], [3, 4]] },
-    { name: 'Pisces Fish', stars: [[0.2, 0.5], [0.4, 0.25], [0.6, 0.4], [0.8, 0.3], [0.5, 0.75]], connections: [[0, 1], [1, 2], [2, 3], [0, 4], [2, 4]] },
-    { name: 'Taurus V', stars: [[0.15, 0.3], [0.35, 0.5], [0.5, 0.65], [0.65, 0.5], [0.85, 0.3]], connections: [[0, 1], [1, 2], [2, 3], [3, 4]] },
-    { name: 'Lupus Wolf', stars: [[0.3, 0.2], [0.55, 0.3], [0.75, 0.5], [0.5, 0.7], [0.25, 0.55]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]] },
-    { name: 'Lynx Line', stars: [[0.1, 0.2], [0.3, 0.35], [0.5, 0.5], [0.7, 0.65], [0.9, 0.8]], connections: [[0, 1], [1, 2], [2, 3], [3, 4]] },
-    { name: 'Serpens Head', stars: [[0.5, 0.15], [0.3, 0.35], [0.45, 0.55], [0.7, 0.5], [0.55, 0.8]], connections: [[0, 1], [1, 2], [2, 3], [2, 4]] }
-  ],
-  
-  // 6 STARS - Dippers and complex shapes
-  6: [
-    { name: 'Ursa Minor', stars: [[0.25, 0.15], [0.3, 0.35], [0.5, 0.4], [0.65, 0.5], [0.75, 0.7], [0.65, 0.85]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]] },
-    { name: 'Perseus Hero', stars: [[0.5, 0.1], [0.35, 0.3], [0.55, 0.45], [0.3, 0.65], [0.65, 0.75], [0.8, 0.4]], connections: [[0, 1], [1, 2], [2, 3], [2, 4], [2, 5]] },
-    { name: 'Scorpius Head', stars: [[0.15, 0.35], [0.35, 0.2], [0.6, 0.25], [0.55, 0.5], [0.35, 0.7], [0.2, 0.55]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]] },
-    { name: 'Bootes Kite', stars: [[0.5, 0.1], [0.75, 0.3], [0.8, 0.6], [0.5, 0.9], [0.2, 0.6], [0.25, 0.3]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]] },
-    { name: 'Gemini Twins', stars: [[0.25, 0.2], [0.4, 0.35], [0.25, 0.55], [0.75, 0.2], [0.6, 0.35], [0.75, 0.55]], connections: [[0, 1], [1, 2], [3, 4], [4, 5], [1, 4]] },
-    { name: 'Virgo Maiden', stars: [[0.5, 0.15], [0.35, 0.35], [0.5, 0.5], [0.65, 0.35], [0.3, 0.75], [0.7, 0.75]], connections: [[0, 2], [1, 2], [2, 3], [2, 4], [2, 5]] },
-    { name: 'Hercules Torso', stars: [[0.35, 0.2], [0.65, 0.2], [0.75, 0.5], [0.6, 0.8], [0.4, 0.8], [0.25, 0.5]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]] },
-    { name: 'Cetus Tail', stars: [[0.15, 0.3], [0.35, 0.45], [0.5, 0.35], [0.65, 0.5], [0.8, 0.4], [0.5, 0.75]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [2, 5]] },
-    { name: 'Pegasus Wing', stars: [[0.2, 0.4], [0.4, 0.2], [0.6, 0.3], [0.8, 0.5], [0.6, 0.7], [0.35, 0.6]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]] },
-    { name: 'Andromeda Chain', stars: [[0.1, 0.5], [0.3, 0.35], [0.5, 0.45], [0.7, 0.35], [0.9, 0.5], [0.5, 0.7]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [2, 5]] }
-  ],
-  
-  // 7 STARS - Big Dipper and major patterns
-  7: [
-    { name: 'Ursa Major', stars: [[0.1, 0.35], [0.25, 0.3], [0.4, 0.35], [0.5, 0.45], [0.65, 0.55], [0.75, 0.45], [0.85, 0.55]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 4]] },
-    { name: 'Orion Hunter', stars: [[0.3, 0.1], [0.7, 0.1], [0.5, 0.35], [0.3, 0.55], [0.5, 0.55], [0.7, 0.55], [0.5, 0.9]], connections: [[0, 2], [1, 2], [2, 4], [3, 4], [4, 5], [4, 6]] },
-    { name: 'Draco Serpent', stars: [[0.15, 0.2], [0.3, 0.35], [0.5, 0.25], [0.7, 0.4], [0.6, 0.6], [0.4, 0.7], [0.2, 0.85]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6]] },
-    { name: 'Cygnus Swan', stars: [[0.5, 0.1], [0.5, 0.35], [0.5, 0.55], [0.2, 0.4], [0.8, 0.4], [0.3, 0.8], [0.7, 0.8]], connections: [[0, 1], [1, 2], [2, 5], [2, 6], [1, 3], [1, 4]] },
-    { name: 'Sagittarius Bow', stars: [[0.2, 0.7], [0.35, 0.5], [0.5, 0.35], [0.7, 0.3], [0.85, 0.4], [0.6, 0.6], [0.4, 0.75]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [2, 5], [5, 6], [6, 0]] },
-    { name: 'Leo Lion', stars: [[0.2, 0.35], [0.35, 0.2], [0.55, 0.25], [0.7, 0.4], [0.55, 0.55], [0.35, 0.6], [0.5, 0.8]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0], [4, 6]] },
-    { name: 'Scorpius Body', stars: [[0.15, 0.3], [0.3, 0.4], [0.45, 0.5], [0.6, 0.55], [0.75, 0.65], [0.85, 0.8], [0.7, 0.85]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6]] },
-    { name: 'Aquila Eagle', stars: [[0.5, 0.1], [0.35, 0.3], [0.5, 0.45], [0.65, 0.3], [0.2, 0.6], [0.5, 0.75], [0.8, 0.6]], connections: [[0, 2], [1, 2], [2, 3], [2, 5], [1, 4], [3, 6]] }
-  ],
-  
-  // 8+ STARS - Full constellations
-  8: [
-    { name: 'Scorpius Full', stars: [[0.1, 0.2], [0.2, 0.3], [0.3, 0.4], [0.45, 0.45], [0.6, 0.5], [0.7, 0.6], [0.8, 0.75], [0.7, 0.85]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7]] },
-    { name: 'Leo Full', stars: [[0.15, 0.3], [0.3, 0.15], [0.5, 0.2], [0.7, 0.35], [0.55, 0.5], [0.35, 0.55], [0.2, 0.55], [0.45, 0.8]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 0], [5, 7]] },
-    { name: 'Centaurus', stars: [[0.2, 0.2], [0.4, 0.25], [0.55, 0.4], [0.7, 0.3], [0.85, 0.45], [0.6, 0.6], [0.4, 0.7], [0.25, 0.8]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [2, 5], [5, 6], [6, 7]] },
-    { name: 'Hydra Head', stars: [[0.5, 0.1], [0.3, 0.25], [0.45, 0.35], [0.6, 0.25], [0.7, 0.4], [0.55, 0.55], [0.35, 0.7], [0.5, 0.85]], connections: [[0, 2], [1, 2], [2, 3], [3, 4], [2, 5], [5, 6], [6, 7]] },
-    { name: 'Phoenix Bird', stars: [[0.5, 0.1], [0.35, 0.3], [0.5, 0.4], [0.65, 0.3], [0.25, 0.55], [0.5, 0.65], [0.75, 0.55], [0.5, 0.9]], connections: [[0, 2], [1, 2], [2, 3], [1, 4], [2, 5], [3, 6], [5, 7]] },
-    { name: 'Ophiuchus', stars: [[0.5, 0.1], [0.35, 0.25], [0.65, 0.25], [0.3, 0.5], [0.7, 0.5], [0.4, 0.75], [0.6, 0.75], [0.5, 0.9]], connections: [[0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6], [5, 7], [6, 7]] }
-  ],
-  
-  // 9-10 STARS
-  9: [
-    { name: 'Sagittarius', stars: [[0.2, 0.3], [0.35, 0.2], [0.5, 0.15], [0.65, 0.25], [0.5, 0.4], [0.35, 0.5], [0.5, 0.6], [0.65, 0.55], [0.5, 0.8]], connections: [[0, 1], [1, 2], [2, 3], [1, 4], [4, 5], [4, 6], [4, 7], [6, 8]] },
-    { name: 'Pegasus Square', stars: [[0.3, 0.2], [0.7, 0.2], [0.7, 0.6], [0.3, 0.6], [0.15, 0.4], [0.5, 0.1], [0.85, 0.4], [0.5, 0.75], [0.5, 0.4]], connections: [[0, 1], [1, 2], [2, 3], [3, 0], [0, 4], [0, 5], [1, 5], [1, 6], [2, 6], [3, 7], [8, 0], [8, 1], [8, 2], [8, 3]] }
-  ],
-  10: [
-    { name: 'Aquarius', stars: [[0.15, 0.2], [0.3, 0.15], [0.45, 0.25], [0.6, 0.2], [0.75, 0.3], [0.55, 0.45], [0.4, 0.55], [0.55, 0.65], [0.4, 0.8], [0.6, 0.85]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [2, 5], [5, 6], [6, 7], [7, 8], [7, 9]] },
-    { name: 'Virgo Full', stars: [[0.5, 0.1], [0.35, 0.25], [0.65, 0.25], [0.25, 0.4], [0.5, 0.4], [0.75, 0.4], [0.35, 0.6], [0.65, 0.6], [0.25, 0.8], [0.5, 0.85]], connections: [[0, 4], [1, 4], [2, 4], [1, 3], [2, 5], [4, 6], [4, 7], [6, 8], [6, 9], [7, 9]] }
-  ],
-  
-  // 11-12 STARS
-  11: [
-    { name: 'Pisces', stars: [[0.15, 0.3], [0.25, 0.2], [0.35, 0.3], [0.45, 0.25], [0.55, 0.3], [0.5, 0.5], [0.55, 0.7], [0.65, 0.8], [0.75, 0.7], [0.85, 0.75], [0.8, 0.6]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 4]] }
-  ],
-  12: [
-    { name: 'Gemini Full', stars: [[0.2, 0.15], [0.35, 0.2], [0.25, 0.35], [0.3, 0.5], [0.2, 0.65], [0.35, 0.8], [0.65, 0.15], [0.8, 0.2], [0.75, 0.35], [0.7, 0.5], [0.8, 0.65], [0.65, 0.8]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11], [1, 7], [3, 9]] },
-    { name: 'Zodiac Ring', stars: [[0.5, 0.1], [0.75, 0.15], [0.9, 0.35], [0.9, 0.6], [0.75, 0.8], [0.5, 0.9], [0.25, 0.8], [0.1, 0.6], [0.1, 0.35], [0.25, 0.15], [0.5, 0.35], [0.5, 0.65]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 0], [10, 11]] }
-  ],
-  
-  // 13-15 STARS
-  13: [
-    { name: 'Corona Borealis', stars: [[0.1, 0.5], [0.2, 0.35], [0.3, 0.25], [0.4, 0.2], [0.5, 0.18], [0.6, 0.2], [0.7, 0.25], [0.8, 0.35], [0.9, 0.5], [0.5, 0.5], [0.35, 0.65], [0.5, 0.75], [0.65, 0.65]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [9, 10], [10, 11], [11, 12], [12, 9], [4, 9]] }
-  ],
-  14: [
-    { name: 'Hercules', stars: [[0.4, 0.1], [0.6, 0.1], [0.3, 0.25], [0.5, 0.3], [0.7, 0.25], [0.35, 0.45], [0.65, 0.45], [0.25, 0.6], [0.5, 0.55], [0.75, 0.6], [0.2, 0.8], [0.4, 0.75], [0.6, 0.75], [0.8, 0.8]], connections: [[0, 3], [1, 3], [2, 3], [3, 4], [2, 5], [4, 6], [5, 7], [5, 8], [6, 8], [6, 9], [7, 10], [8, 11], [8, 12], [9, 13]] }
-  ],
-  15: [
-    { name: 'Serpens', stars: [[0.1, 0.2], [0.2, 0.25], [0.3, 0.2], [0.4, 0.3], [0.5, 0.25], [0.6, 0.35], [0.65, 0.5], [0.6, 0.6], [0.5, 0.65], [0.4, 0.6], [0.35, 0.7], [0.4, 0.8], [0.5, 0.85], [0.6, 0.8], [0.7, 0.75]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11], [11, 12], [12, 13], [13, 14]] },
-    { name: 'Eridanus River', stars: [[0.8, 0.1], [0.75, 0.2], [0.65, 0.25], [0.55, 0.3], [0.5, 0.4], [0.55, 0.5], [0.6, 0.55], [0.55, 0.6], [0.45, 0.65], [0.35, 0.6], [0.3, 0.7], [0.35, 0.75], [0.3, 0.8], [0.2, 0.85], [0.15, 0.9]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11], [11, 12], [12, 13], [13, 14]] }
-  ],
-  
-  // 16-20 STARS - Epic constellations
-  16: [
-    { name: 'Hydra', stars: [[0.15, 0.25], [0.25, 0.2], [0.3, 0.3], [0.2, 0.35], [0.35, 0.35], [0.45, 0.4], [0.55, 0.38], [0.65, 0.42], [0.72, 0.5], [0.78, 0.55], [0.82, 0.62], [0.85, 0.7], [0.82, 0.78], [0.75, 0.82], [0.65, 0.8], [0.55, 0.75]], connections: [[0, 1], [1, 2], [2, 3], [3, 0], [2, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11], [11, 12], [12, 13], [13, 14], [14, 15]] }
-  ],
-  18: [
-    { name: 'Draco Full', stars: [[0.5, 0.15], [0.6, 0.12], [0.7, 0.18], [0.65, 0.28], [0.75, 0.35], [0.8, 0.45], [0.75, 0.55], [0.65, 0.6], [0.55, 0.55], [0.45, 0.6], [0.35, 0.55], [0.3, 0.65], [0.35, 0.75], [0.45, 0.8], [0.55, 0.78], [0.6, 0.85], [0.5, 0.9], [0.4, 0.88]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11], [11, 12], [12, 13], [13, 14], [14, 15], [15, 16], [16, 17]] }
-  ],
-  20: [
-    { name: 'Milky Way Arm', stars: [[0.1, 0.15], [0.15, 0.22], [0.22, 0.2], [0.28, 0.28], [0.35, 0.25], [0.4, 0.32], [0.48, 0.3], [0.55, 0.35], [0.6, 0.4], [0.65, 0.48], [0.62, 0.55], [0.58, 0.62], [0.52, 0.65], [0.48, 0.72], [0.55, 0.78], [0.62, 0.75], [0.7, 0.8], [0.78, 0.78], [0.85, 0.82], [0.9, 0.88]], connections: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11], [11, 12], [12, 13], [13, 14], [14, 15], [15, 16], [16, 17], [17, 18], [18, 19]] }
-  ]
-};
-
-// Get pattern for a specific star count with better variety
-const getConstellationPattern = (starCount, seed) => {
-  // Find the best matching pattern
-  let count = starCount;
-  
-  // For counts without exact match, find closest available
-  if (!CONSTELLATION_PATTERNS[count]) {
-    const availableCounts = Object.keys(CONSTELLATION_PATTERNS).map(Number).sort((a, b) => a - b);
-    // Find closest count that's <= starCount, or the highest available
-    count = availableCounts.reduce((prev, curr) => 
-      curr <= starCount ? curr : prev, availableCounts[0]);
-  }
-  
-  const patterns = CONSTELLATION_PATTERNS[count];
-  // Use a hash-like function for better distribution
-  const hash = (seed * 2654435761) % patterns.length;
-  const index = Math.abs(hash) % patterns.length;
-  return patterns[index];
-};
-
-// Galaxy figurine patterns - detailed artwork for each category
-const GALAXY_FIGURINES = {
-  Fitness: [
-    { 
-      name: 'The Warrior',
-      description: 'Strength through discipline',
-      stars: [[0.5, 0.08], [0.5, 0.18], [0.35, 0.28], [0.65, 0.28], [0.22, 0.22], [0.78, 0.22], [0.5, 0.38], [0.32, 0.58], [0.68, 0.58], [0.22, 0.82], [0.78, 0.82], [0.12, 0.15], [0.88, 0.35]],
-      connections: [[0, 1], [1, 2], [1, 3], [2, 4], [3, 5], [1, 6], [6, 7], [6, 8], [7, 9], [8, 10], [4, 11], [5, 12]],
-      // Warrior figure with shield and sword
-      figurePath: `
-        M250,30 C235,30 225,45 225,60 C225,75 235,90 250,90 C265,90 275,75 275,60 C275,45 265,30 250,30
-        M230,60 A8,8 0 1,1 230,61 M270,60 A8,8 0 1,1 270,61
-        M250,90 L250,180 C250,180 240,200 250,200 C260,200 250,180 250,180
-        M250,110 L200,130 C180,140 150,130 130,100 L110,70 L100,50
-        M250,110 L300,130 C320,140 350,160 380,200 L400,240
-        M200,130 C190,150 185,180 190,210 C195,240 180,270 170,300
-        M300,130 C310,150 315,180 310,210 C305,240 320,270 330,300
-        M250,200 L230,280 C220,320 200,360 180,400
-        M250,200 L270,280 C280,320 300,360 320,400
-        M130,100 C120,110 125,130 140,140 C155,150 140,170 130,180
-        M380,200 L400,210 L420,200 L400,220 L390,240
-      `
-    },
-    {
-      name: 'The Runner',
-      description: 'Speed and endurance',
-      stars: [[0.4, 0.1], [0.42, 0.22], [0.35, 0.32], [0.52, 0.32], [0.38, 0.48], [0.25, 0.42], [0.68, 0.52], [0.15, 0.68], [0.82, 0.85], [0.55, 0.62], [0.42, 0.82]],
-      connections: [[0, 1], [1, 2], [1, 3], [2, 5], [3, 6], [1, 4], [4, 9], [5, 7], [6, 8], [9, 10]],
-      figurePath: `
-        M195,45 C180,45 170,60 175,75 C180,90 195,95 205,90
-        M185,65 A5,5 0 1,1 185,66 M200,65 A5,5 0 1,1 200,66
-        M205,90 L190,140 L160,170 L100,260 L80,300
-        M190,140 L250,180 L340,200 L400,340
-        M220,160 L260,260 L210,360
-        M160,170 C150,180 145,200 150,220
-        M340,200 C350,210 355,230 350,250
-      `
-    }
-  ],
-  Tech: [
-    {
-      name: 'The Circuit',
-      description: 'Connected innovation',
-      stars: [[0.5, 0.1], [0.25, 0.25], [0.75, 0.25], [0.15, 0.5], [0.5, 0.4], [0.85, 0.5], [0.25, 0.75], [0.5, 0.65], [0.75, 0.75], [0.5, 0.9], [0.35, 0.55], [0.65, 0.55]],
-      connections: [[0, 1], [0, 2], [1, 3], [2, 5], [1, 4], [2, 4], [3, 6], [5, 8], [4, 7], [6, 9], [8, 9], [4, 10], [4, 11], [10, 7], [11, 7]],
-      figurePath: `
-        M250,50 L250,80
-        M250,80 L150,120 L80,200 L120,300 L250,360 L380,300 L420,200 L350,120 L250,80
-        M250,160 L180,220 L250,280 L320,220 L250,160
-        M150,120 L120,120 L100,100 M350,120 L380,120 L400,100
-        M80,200 L50,200 L30,180 M420,200 L450,200 L470,180
-        M120,300 L100,320 L80,310 M380,300 L400,320 L420,310
-        M180,220 L160,220 L140,200 M320,220 L340,220 L360,200
-        M250,280 L250,310 L230,330 L270,330 L250,310
-      `
-    },
-    {
-      name: 'The Robot',
-      description: 'Artificial intelligence',
-      stars: [[0.5, 0.05], [0.35, 0.15], [0.65, 0.15], [0.3, 0.28], [0.7, 0.28], [0.35, 0.38], [0.65, 0.38], [0.5, 0.48], [0.28, 0.58], [0.72, 0.58], [0.25, 0.78], [0.75, 0.78], [0.35, 0.92], [0.65, 0.92]],
-      connections: [[0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6], [5, 6], [5, 7], [6, 7], [7, 8], [7, 9], [8, 10], [9, 11], [10, 12], [11, 13]],
-      figurePath: `
-        M250,20 L250,35
-        M200,60 L200,150 L180,150 L180,60 L200,60 M300,60 L300,150 L320,150 L320,60 L300,60
-        M200,60 L250,35 L300,60
-        M200,150 L180,150 L180,160 L200,160 L250,200 L300,160 L320,160 L320,150 L300,150
-        M220,90 A15,15 0 1,0 220,91 M280,90 A15,15 0 1,0 280,91
-        M225,95 A5,5 0 1,0 225,96 M275,95 A5,5 0 1,0 275,96
-        M230,130 L270,130
-        M250,200 L160,240 L140,320 L180,380
-        M250,200 L340,240 L360,320 L320,380
-        M160,240 L130,230 L110,250 M340,240 L370,230 L390,250
-      `
-    }
-  ],
-  Knowledge: [
-    {
-      name: 'The Scholar',
-      description: 'Wisdom through learning',
-      stars: [[0.5, 0.08], [0.5, 0.2], [0.35, 0.3], [0.65, 0.3], [0.5, 0.4], [0.3, 0.5], [0.7, 0.5], [0.2, 0.45], [0.8, 0.45], [0.35, 0.7], [0.65, 0.7], [0.3, 0.9], [0.7, 0.9]],
-      connections: [[0, 1], [1, 2], [1, 3], [2, 4], [3, 4], [2, 5], [3, 6], [5, 7], [6, 8], [4, 9], [4, 10], [9, 11], [10, 12]],
-      figurePath: `
-        M250,35 C230,35 215,50 215,70 C215,90 230,105 250,105 C270,105 285,90 285,70 C285,50 270,35 250,35
-        M235,65 A6,6 0 1,1 235,66 M265,65 A6,6 0 1,1 265,66
-        M250,105 L250,180
-        M250,120 C230,120 200,130 180,150 L150,170 L120,180 L100,160
-        M250,120 C270,120 300,130 320,150 L350,170 L380,180 L400,160
-        M180,150 C170,170 165,200 170,240 C175,280 160,320 150,370
-        M320,150 C330,170 335,200 330,240 C325,280 340,320 350,370
-        M250,180 L230,280 L220,370
-        M250,180 L270,280 L280,370
-        M150,170 L140,190 L160,200 L140,210 L150,230
-        M350,170 L360,190 L340,200 L360,210 L350,230
-      `
-    },
-    {
-      name: 'The Owl',
-      description: 'Ancient wisdom',
-      stars: [[0.5, 0.12], [0.35, 0.22], [0.65, 0.22], [0.25, 0.32], [0.75, 0.32], [0.35, 0.38], [0.65, 0.38], [0.5, 0.48], [0.3, 0.55], [0.7, 0.55], [0.2, 0.7], [0.8, 0.7], [0.5, 0.75], [0.4, 0.9], [0.6, 0.9]],
-      connections: [[0, 1], [0, 2], [1, 3], [2, 4], [1, 5], [2, 6], [5, 7], [6, 7], [3, 8], [4, 9], [8, 10], [9, 11], [7, 12], [12, 13], [12, 14]],
-      figurePath: `
-        M250,55 C200,55 160,95 160,150 C160,180 175,200 195,215 L195,280 C195,320 215,355 250,355 C285,355 305,320 305,280 L305,215 C325,200 340,180 340,150 C340,95 300,55 250,55
-        M195,120 A30,30 0 1,0 195,121 M305,120 A30,30 0 1,0 305,121
-        M205,125 A12,12 0 1,0 205,126 M295,125 A12,12 0 1,0 295,126
-        M250,160 L250,180 L240,195 L260,195 L250,180
-        M160,150 L120,140 L80,160 L90,180 L110,170
-        M340,150 L380,140 L420,160 L410,180 L390,170
-        M195,280 C175,290 160,310 170,340 L200,380
-        M305,280 C325,290 340,310 330,340 L300,380
-      `
-    }
-  ],
-  Social: [
-    {
-      name: 'The Embrace',
-      description: 'Human connection',
-      stars: [[0.32, 0.1], [0.68, 0.1], [0.32, 0.22], [0.68, 0.22], [0.22, 0.32], [0.78, 0.32], [0.5, 0.38], [0.18, 0.52], [0.82, 0.52], [0.32, 0.68], [0.68, 0.68], [0.28, 0.88], [0.72, 0.88]],
-      connections: [[0, 2], [1, 3], [2, 4], [3, 5], [2, 6], [3, 6], [4, 7], [5, 8], [6, 9], [6, 10], [9, 11], [10, 12], [4, 5]],
-      figurePath: `
-        M160,45 C145,45 135,60 140,75 C145,90 160,95 170,90
-        M340,45 C355,45 365,60 360,75 C355,90 340,95 330,90
-        M150,65 A5,5 0 1,1 150,66 M165,65 A5,5 0 1,1 165,66
-        M335,65 A5,5 0 1,1 335,66 M350,65 A5,5 0 1,1 350,66
-        M170,90 L170,140 L140,170 L100,220
-        M330,90 L330,140 L360,170 L400,220
-        M170,140 C200,160 300,160 330,140
-        M140,170 L180,280 L160,370
-        M360,170 L320,280 L340,370
-        M250,150 L230,280 L210,370
-        M250,150 L270,280 L290,370
-        M180,280 C200,270 300,270 320,280
-      `
-    },
-    {
-      name: 'The Heart',
-      description: 'Love and care',
-      stars: [[0.5, 0.18], [0.32, 0.22], [0.68, 0.22], [0.2, 0.35], [0.8, 0.35], [0.25, 0.52], [0.75, 0.52], [0.35, 0.68], [0.65, 0.68], [0.5, 0.88], [0.15, 0.42], [0.85, 0.42]],
-      connections: [[0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6], [5, 7], [6, 8], [7, 9], [8, 9], [3, 10], [4, 11]],
-      figurePath: `
-        M250,80 
-        C200,50 120,80 120,160 C120,240 250,350 250,350 
-        C250,350 380,240 380,160 C380,80 300,50 250,80
-        M180,120 A25,25 0 1,1 180,121
-        M320,120 A25,25 0 1,1 320,121
-        M250,180 L250,220
-        M200,200 L250,220 L300,200
-      `
-    }
-  ],
-  Work: [
-    {
-      name: 'The Architect',
-      description: 'Building greatness',
-      stars: [[0.5, 0.08], [0.5, 0.2], [0.3, 0.3], [0.7, 0.3], [0.2, 0.45], [0.8, 0.45], [0.5, 0.5], [0.35, 0.65], [0.65, 0.65], [0.25, 0.8], [0.75, 0.8], [0.15, 0.6], [0.85, 0.6]],
-      connections: [[0, 1], [1, 2], [1, 3], [2, 4], [3, 5], [2, 6], [3, 6], [6, 7], [6, 8], [7, 9], [8, 10], [4, 11], [5, 12]],
-      figurePath: `
-        M250,35 C230,35 220,50 225,65 C230,80 245,90 250,90 C255,90 270,80 275,65 C280,50 270,35 250,35
-        M240,60 A5,5 0 1,1 240,61 M260,60 A5,5 0 1,1 260,61
-        M250,90 L250,200
-        M250,120 L180,150 L120,180 L80,240
-        M250,120 L320,150 L380,180 L420,240
-        M180,150 C170,170 170,200 175,240 C180,280 165,320 150,370
-        M320,150 C330,170 330,200 325,240 C320,280 335,320 350,370
-        M250,200 L220,280 L200,370
-        M250,200 L280,280 L300,370
-        M120,180 L100,200 L110,220 L90,240
-        M380,180 L400,200 L390,220 L410,240
-      `
-    },
-    {
-      name: 'The Tower',
-      description: 'Reaching new heights',
-      stars: [[0.5, 0.05], [0.4, 0.15], [0.6, 0.15], [0.35, 0.3], [0.65, 0.3], [0.3, 0.5], [0.7, 0.5], [0.35, 0.7], [0.65, 0.7], [0.3, 0.9], [0.7, 0.9], [0.5, 0.45]],
-      connections: [[0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6], [5, 7], [6, 8], [7, 9], [8, 10], [3, 4], [5, 6], [7, 8], [9, 10], [3, 11], [4, 11]],
-      figurePath: `
-        M250,20 L230,60 L210,60 L190,120 L170,120 L150,200 L130,200 L110,360
-        M250,20 L270,60 L290,60 L310,120 L330,120 L350,200 L370,200 L390,360
-        M110,360 L390,360
-        M190,120 L310,120
-        M150,200 L350,200
-        M210,60 L290,60
-        M230,160 L270,160 M210,240 L290,240 M190,320 L310,320
-        M250,60 L250,360
-      `
-    }
-  ],
-  Mindfulness: [
-    {
-      name: 'The Meditator',
-      description: 'Inner peace',
-      stars: [[0.5, 0.1], [0.5, 0.22], [0.35, 0.32], [0.65, 0.32], [0.2, 0.4], [0.8, 0.4], [0.5, 0.45], [0.3, 0.6], [0.7, 0.6], [0.2, 0.75], [0.8, 0.75], [0.35, 0.85], [0.65, 0.85]],
-      connections: [[0, 1], [1, 2], [1, 3], [2, 4], [3, 5], [2, 6], [3, 6], [6, 7], [6, 8], [7, 9], [8, 10], [9, 11], [10, 12], [11, 12]],
-      figurePath: `
-        M250,45 C230,45 215,60 220,80 C225,100 240,110 250,110 C260,110 275,100 280,80 C285,60 270,45 250,45
-        M240,70 A5,5 0 1,1 240,71 M260,70 A5,5 0 1,1 260,71
-        M250,110 L250,180
-        M250,140 L180,160 L120,180 L100,160
-        M250,140 L320,160 L380,180 L400,160
-        M250,180 C250,200 200,220 180,260 C160,300 180,340 200,360 L300,360 C320,340 340,300 320,260 C300,220 250,200 250,180
-        M180,260 L120,300 L100,280
-        M320,260 L380,300 L400,280
-        M200,360 L200,380 L220,390 M300,360 L300,380 L280,390
-      `
-    },
-    {
-      name: 'The Lotus',
-      description: 'Growth and enlightenment',
-      stars: [[0.5, 0.15], [0.35, 0.25], [0.65, 0.25], [0.2, 0.4], [0.8, 0.4], [0.5, 0.45], [0.3, 0.55], [0.7, 0.55], [0.15, 0.65], [0.85, 0.65], [0.5, 0.7], [0.35, 0.85], [0.65, 0.85]],
-      connections: [[0, 1], [0, 2], [1, 3], [2, 4], [1, 5], [2, 5], [3, 6], [4, 7], [6, 8], [7, 9], [5, 10], [10, 11], [10, 12], [8, 11], [9, 12]],
-      figurePath: `
-        M250,65 C220,65 200,85 200,110 C200,135 220,155 250,155 C280,155 300,135 300,110 C300,85 280,65 250,65
-        M250,155 L250,200
-        M200,110 C160,100 130,130 140,170 C150,210 180,230 200,240
-        M300,110 C340,100 370,130 360,170 C350,210 320,230 300,240
-        M140,170 C100,160 70,200 90,250 C110,300 160,320 200,340
-        M360,170 C400,160 430,200 410,250 C390,300 340,320 300,340
-        M200,240 C180,260 170,300 200,340 L250,280 L300,340 C330,300 320,260 300,240
-        M250,280 L250,320
-        M200,340 L180,370 L200,390
-        M300,340 L320,370 L300,390
-      `
-    }
-  ],
-  Other: [
-    {
-      name: 'The Nova',
-      description: 'Shining bright',
-      stars: [[0.5, 0.1], [0.35, 0.35], [0.65, 0.35], [0.2, 0.45], [0.8, 0.45], [0.5, 0.5], [0.3, 0.7], [0.7, 0.7], [0.4, 0.9], [0.6, 0.9]],
-      connections: [[0, 5], [1, 5], [2, 5], [3, 1], [4, 2], [5, 6], [5, 7], [6, 8], [7, 9], [1, 2], [6, 7]],
-      figurePath: `
-        M250,50 L265,130 L350,150 L280,180 L300,270 L250,210 L200,270 L220,180 L150,150 L235,130 Z
-        M250,170 A35,35 0 1,0 250,171
-        M250,50 L250,30 M350,150 L380,150 M300,270 L320,300 M200,270 L180,300 M150,150 L120,150
-      `
-    }
-  ]
-};
-
-// Get figurine for a galaxy based on size and category
-const getGalaxyFigurine = (category, starCount) => {
-  const figurines = GALAXY_FIGURINES[category] || GALAXY_FIGURINES.Other;
-  // Larger galaxies get the first (more elaborate) figurine
-  const index = starCount > 15 ? 0 : figurines.length - 1;
-  return figurines[Math.min(index, figurines.length - 1)];
-};
-
-// ============================================================================
-// TIER 3 — "Universe View" dot map with pan/zoom, viewport culling, focus zoom.
-// Each day is a single glowing dot; zooming past 1.5x upgrades visible dots to
-// simplified (Tier 2) mini-constellations; clicking a dot animates the camera to
-// center on it and reveals its full constellation. No CSS keyframe animations;
-// requestAnimationFrame is used ONLY for the pan/zoom camera transform.
-// ============================================================================
-const T3_W = 860;        // logical canvas width (px)
-const T3_H = 540;        // logical canvas height (px)
-const T3_PAD = 56;
-const T3_CELL = 60;
-const t3Clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+// --- Extracted modules (Phase 0 file split) ---
+import { BG_STARS_30 } from './constants/bgStars';
+import { STORAGE_KEY, loadStoredCards } from './constants/storage';
+import { T3_W, T3_H, T3_PAD, T3_CELL, t3Clamp } from './constants/tier3';
+import { CONSTELLATION_PATTERNS, getConstellationPattern } from './constants/constellations';
+import { GALAXY_FIGURINES, getGalaxyFigurine } from './constants/galaxyFigurines';
+import {
+  TARS_API_KEY, TARS_API_URL, TARS_MODEL, TARS_ERROR_MESSAGE,
+  TARS_AUTO_PROMPT, TARS_SUGGESTIONS, TARS_PERSONALITY,
+  buildTarsSystemPrompt, callTarsApi, buildSbSystemPrompt, extractJson
+} from './api/tars';
+import {
+  Plus, Calendar, Brain, Settings, X, Folder, ArrowLeft, Trash2,
+  MessageCircle, Download, ChevronDown, ChevronRight, Sparkles, Galaxy
+} from './components/icons';
 
 // ============================================================================
 // SingleDayConstellation — full Tier-1-quality rendering of ONE day.
@@ -1465,9 +885,9 @@ function Tier3DotMap({ cards, categoryColors, onZoomTierChange, sbHighlightedWin
                     ))}
                   </defs>
 
-                  {/* Background stars */}
-                  {[...Array(30)].map((_, i) => (
-                    <circle key={i} cx={(i * 47) % 600} cy={(i * 31) % 400} r={0.5 + Math.random() * 0.5} fill="#fff" opacity={0.1 + Math.random() * 0.15} />
+                  {/* Background stars (stable, see BG_STARS_30) */}
+                  {BG_STARS_30.map((s, i) => (
+                    <circle key={i} cx={s.cx} cy={s.cy} r={s.r} fill="#fff" opacity={s.opacity} />
                   ))}
 
                   {/* Connections */}
@@ -2527,9 +1947,9 @@ function ConstellationCanvas({ cards, categoryColors, forceAnimate, sbHighlighte
                       ))}
                     </defs>
 
-                    {/* Background stars */}
-                    {[...Array(30)].map((_, i) => (
-                      <circle key={i} cx={(i * 47) % 600} cy={(i * 31) % 400} r={0.5 + Math.random() * 0.5} fill="#fff" opacity={0.1 + Math.random() * 0.15}/>
+                    {/* Background stars (stable, see BG_STARS_30) */}
+                    {BG_STARS_30.map((s, i) => (
+                      <circle key={i} cx={s.cx} cy={s.cy} r={s.r} fill="#fff" opacity={s.opacity}/>
                     ))}
 
                     {/* Constellation connections */}
@@ -3165,14 +2585,19 @@ export default function DailyWinsApp() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [sbMessages, sbLoading, sbTarsOpen, sbTrailData]);
 
-  // Persist all cards to localStorage on every change (Change 1)
+  // Persist all cards to localStorage (debounced 250ms). Writing a serialized
+  // ~1500-win dataset synchronously on every keystroke/slider tick was the main
+  // source of UI jank during Dev Tools interaction.
   useEffect(() => {
-    try {
-      if (typeof localStorage === 'undefined') return;
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(allCards));
-    } catch (e) {
-      console.warn('Failed to save cards to localStorage:', e);
-    }
+    if (typeof localStorage === 'undefined') return;
+    const handle = setTimeout(() => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(allCards));
+      } catch (e) {
+        console.warn('Failed to save cards to localStorage:', e);
+      }
+    }, 250);
+    return () => clearTimeout(handle);
   }, [allCards]);
 
   // Distinct goal names already used across existing wins (for the dropdown)
@@ -5147,7 +4572,7 @@ export default function DailyWinsApp() {
                       <div key={cat} className="flex items-center gap-1.5 mb-0.5">
                         <span className="text-slate-300 text-xs w-16 truncate">{cat}</span>
                         <input type="range" min="0" max="100" value={value}
-                          onChange={(e) => setGeneratorConfig(prev => ({ ...prev, categoryDistribution: { ...prev.categoryDistribution, [cat]: parseInt(e.target.value) } }))}
+                          onChange={(e) => { const v = parseInt(e.target.value); startTransition(() => setGeneratorConfig(prev => ({ ...prev, categoryDistribution: { ...prev.categoryDistribution, [cat]: v } }))); }}
                           className="flex-1 h-1"/>
                         <span className="text-slate-400 text-xs w-6">{value}%</span>
                       </div>
@@ -5156,13 +4581,13 @@ export default function DailyWinsApp() {
                   <div>
                     <h4 className="text-slate-400 text-xs font-bold mb-1">Reflection Rate: {generatorConfig.reflectionRate}%</h4>
                     <input type="range" min="0" max="100" value={generatorConfig.reflectionRate}
-                      onChange={(e) => setGeneratorConfig(prev => ({ ...prev, reflectionRate: parseInt(e.target.value) }))}
+                      onChange={(e) => { const v = parseInt(e.target.value); startTransition(() => setGeneratorConfig(prev => ({ ...prev, reflectionRate: v }))); }}
                       className="w-full h-1 mb-2"/>
                     {Object.entries(generatorConfig.reflectionStatusDistribution).map(([status, value]) => (
                       <div key={status} className="flex items-center gap-1.5 mb-0.5">
                         <span className="text-slate-300 text-xs w-16">{status === 'open' ? '🟡 Open' : status === 'inProgress' ? '🟠 WIP' : '⚫ Done'}</span>
                         <input type="range" min="0" max="100" value={value}
-                          onChange={(e) => setGeneratorConfig(prev => ({ ...prev, reflectionStatusDistribution: { ...prev.reflectionStatusDistribution, [status]: parseInt(e.target.value) } }))}
+                          onChange={(e) => { const v = parseInt(e.target.value); startTransition(() => setGeneratorConfig(prev => ({ ...prev, reflectionStatusDistribution: { ...prev.reflectionStatusDistribution, [status]: v } }))); }}
                           className="flex-1 h-1"/>
                         <span className="text-slate-400 text-xs w-6">{value}%</span>
                       </div>
