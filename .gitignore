@@ -1,2 +1,7 @@
 node_modules/
 dist/
+.env
+.env.local
+*APIkey*
+*api_key*
+*api-key*
